@@ -1,0 +1,19 @@
+{
+  "name": "صوت صافي — تنقية صوت المحاضرة",
+  "short_name": "صوت صافي",
+  "description": "بنشيل دوشة المحاضرة ونسيب صوت الدكتور. كله على تليفونك، من غير رفع ولا سيرفر.",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#080d16",
+  "theme_color": "#080d16",
+  "version": "1.0.0",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
