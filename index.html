@@ -83,6 +83,15 @@
   .big:active{transform:translateY(1px)}
   .big[disabled]{filter:saturate(.35) brightness(.75); box-shadow:none}
 
+  /* strength selector */
+  .strength{display:flex; align-items:center; gap:10px; margin-top:14px}
+  .strength>span{font-size:12.5px; color:var(--dim); white-space:nowrap}
+  .seg3{display:grid; grid-template-columns:1fr 1fr 1fr; gap:4px; flex:1;
+    background:#0c1420; border:1px solid var(--line); border-radius:11px; padding:3px}
+  .seg3 button{border:0; background:transparent; color:var(--dim); font:inherit; font-size:13px;
+    font-weight:700; padding:8px 4px; border-radius:8px; cursor:pointer}
+  .seg3 button.on{background:var(--card2); color:var(--fg)}
+
   /* progress */
   .prog{margin-top:14px}
   .bar{height:10px; border-radius:99px; background:#0c1420; overflow:hidden; border:1px solid var(--line)}
@@ -115,6 +124,10 @@
   <section class="card fatal hidden" id="fatal"></section>
 
   <!-- source -->
+  <section class="card hidden" id="resume">
+    <p class="hint" id="resumeTxt" style="margin:0"></p>
+  </section>
+
   <section class="pick" id="pick">
     <button class="btn" id="btnMic">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
@@ -154,6 +167,15 @@
       <div class="meta" id="meta"></div>
     </div>
 
+    <div class="strength" id="strength">
+      <span>قوة التنقية</span>
+      <div class="seg3">
+        <button data-mode="natural">طبيعي</button>
+        <button data-mode="medium" class="on">متوسط</button>
+        <button data-mode="strong">قوي</button>
+      </div>
+    </div>
+
     <button class="big" id="btnClean">نقّي</button>
 
     <div class="prog hidden" id="prog">
@@ -162,9 +184,12 @@
       <div class="stage" id="stage"></div>
     </div>
 
-    <a class="btn dl hidden" id="dl" download="sawt-safi.wav">
+    <a class="btn dl hidden" id="dlMp3" download="sawt-safi.mp3">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>
-      نزّل الملف المنقّى
+      نزّل MP3
+    </a>
+    <a class="btn hidden" id="dl" download="sawt-safi.wav" style="margin-top:8px;min-height:44px;font-size:14px">
+      نزّل WAV (أكبر بكتير)
     </a>
     <p class="hint hidden" id="result"></p>
   </section>

@@ -1,26 +1,31 @@
 // صوت صافي — model worker.
-// Loads DeepFilterNet3 once, then cleans recordings frame by frame.
-// Nothing leaves the phone except the one-time model download from a
-// version-pinned CDN; after that the model lives in the local Cache.
+// Loads DeepFilterNet3 once (pinned CDN, then Cache) and cleans one segment at a
+// time. The page keeps audio on disk; this worker holds one segment in memory.
 
 import { DeepFilter } from './df.js';
-import { SR, DEFAULTS, denoiseInt16 } from './pipeline.js';
+import { DEFAULTS, denoiseInt16, dspOnly, modelGate } from './pipeline.js';
+import { Mp3Encoder } from './lamejs.js';
 
-// Pinned to the exact published build. Never use @latest: the weights must not
-// change under the app.
 const CDN_URLS = [
   'https://cdn.jsdelivr.net/npm/@lofcz/deepfilternet-web@0.1.0/dist/df_bg.wasm',
   'https://unpkg.com/@lofcz/deepfilternet-web@0.1.0/dist/df_bg.wasm',
 ];
 const MODEL_CACHE = 'sawt-safi-model-1';
 
-let wasmModuleUrl = null;
-let df = null;
-let ready = false;
+// Per-mode model settings, all measured on a real lecture recording.
+//   medium: the model capped at 8 dB, mixed 40% into the original -> the noise
+//           floor barely moves but the voice is untouched (best word retention).
+//   strong: the model at full 20 dB, no mix -> biggest noise cut, costs words.
+const MODES = {
+  medium: { atten: 8, mix: 0.4 },
+  strong: { atten: 20, mix: 1.0 },
+  gated: { atten: 20, mix: 1.0, gate: true },
+};
 
-function post(msg) {
-  self.postMessage(msg);
-}
+let wasmModuleUrl = null;
+let mp3 = null;
+
+const post = (m, t) => (t && t.length ? self.postMessage(m, t) : self.postMessage(m));
 
 async function cachedModel() {
   if (!('caches' in self)) return null;
@@ -31,13 +36,10 @@ async function cachedModel() {
       if (hit) {
         const buf = await hit.arrayBuffer();
         post({ type: 'log', text: `model from cache ${Math.round(buf.byteLength / 1e6)}MB` });
-        post({ type: 'modelProgress', pct: 100 });
         return URL.createObjectURL(new Blob([buf], { type: 'application/wasm' }));
       }
     }
-  } catch (e) {
-    post({ type: 'log', text: 'cache read failed: ' + e.message });
-  }
+  } catch (e) {}
   return null;
 }
 
@@ -64,13 +66,11 @@ async function downloadModel() {
         try {
           const cache = await caches.open(MODEL_CACHE);
           await cache.put(url, new Response(buf, { headers: { 'Content-Type': 'application/wasm' } }));
-        } catch (e) {
-          post({ type: 'log', text: 'cache write failed: ' + e.message });
-        }
+        } catch (e) {}
       }
       return URL.createObjectURL(new Blob([buf], { type: 'application/wasm' }));
     } catch (e) {
-      post({ type: 'log', text: `cdn failed (${new URL(url).host}): ${e.message}` });
+      post({ type: 'log', text: `cdn failed: ${e.message}` });
     }
   }
   return null;
@@ -84,14 +84,11 @@ async function localModel() {
       let buf;
       if (name.endsWith('.gz')) {
         if (typeof DecompressionStream !== 'function') continue;
-        buf = await new Response(
-          res.body.pipeThrough(new DecompressionStream('gzip'))
-        ).arrayBuffer();
+        buf = await new Response(res.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
       } else {
         buf = await res.arrayBuffer();
       }
       post({ type: 'modelProgress', pct: 100 });
-      post({ type: 'log', text: 'model from local file ' + name });
       return URL.createObjectURL(new Blob([buf], { type: 'application/wasm' }));
     } catch (e) {}
   }
@@ -101,58 +98,104 @@ async function localModel() {
 async function loadWasm() {
   if (wasmModuleUrl) return wasmModuleUrl;
   wasmModuleUrl = (await cachedModel()) || (await downloadModel()) || (await localModel());
-  if (!wasmModuleUrl) throw new Error('مش قادر أجيب الموديل — اتأكد من النت أول مرة');
+  if (!wasmModuleUrl) throw new Error('مش قادر أجيب الموديل — محتاج نت أول مرة بس');
   return wasmModuleUrl;
-}
-
-async function getModel({ attenuationDb, postFilterBeta }) {
-  if (!df) {
-    const url = await loadWasm();
-    const t0 = performance.now();
-    df = await DeepFilter.create({ wasmUrl: url, attenuationLimit: attenuationDb });
-    post({ type: 'log', text: `model ready in ${Math.round(performance.now() - t0)}ms, frame=${df.frameLength}` });
-  }
-  df.setAttenuationLimit(attenuationDb);
-  df.setPostFilterBeta(postFilterBeta);
-  return df;
-}
-
-function resetModel() {
-  if (df) {
-    try {
-      df.destroy();
-    } catch (e) {}
-    df = null;
-  }
 }
 
 self.onmessage = async (ev) => {
   const msg = ev.data;
   try {
     if (msg.type === 'warmup') {
-      await getModel({
-        attenuationDb: DEFAULTS.attenuationDb,
-        postFilterBeta: DEFAULTS.postFilterBeta,
-      });
-      ready = true;
+      const url = await loadWasm();
+      const t0 = performance.now();
+      const df = await DeepFilter.create({ wasmUrl: url, attenuationLimit: DEFAULTS.attenuationDb });
+      df.setPostFilterBeta(DEFAULTS.postFilterBeta);
+      df.destroy();
+      post({ type: 'log', text: `model ready in ${Math.round(performance.now() - t0)}ms frame=${df.frameLength}` });
       post({ type: 'ready' });
       return;
     }
 
-    if (msg.type === 'run') {
-      const { id, pcm, params } = msg;
-      const cfg = { ...DEFAULTS, ...(params || {}) };
-      resetModel(); // the model's state must not leak between recordings
-      post({ type: 'stage', id, stage: 'model' });
-      const model = await getModel(cfg);
-      post({ type: 'stage', id, stage: 'denoise' });
+    // Clean one segment. `pcm` already carries the context padding; the reply is
+    // the whole processed buffer plus where the useful part starts.
+    if (msg.type === 'seg') {
+      const { id, index, pcm, trimStart, trimLen, atten, beta, mode } = msg;
 
-      const { wav, stats } = await denoiseInt16(model, pcm, cfg, (done, total) => {
-        post({ type: 'progress', id, done, total });
-      });
+      // طبيعي: DSP only. No model, so it works offline-first time and cannot
+      // damage a word — it only turns the level down where it is already quiet.
+      if (mode === 'natural') {
+        const t0 = performance.now();
+        const seg = pcm.slice(trimStart, trimStart + trimLen);
+        dspOnly(seg);
+        post(
+          {
+            type: 'segDone',
+            id,
+            index,
+            pcm: seg,
+            trimStart: 0,
+            trimLen,
+            stats: { mode: 'natural', ms: Math.round(performance.now() - t0) },
+          },
+          [seg.buffer]
+        );
+        return;
+      }
 
-      resetModel();
-      post({ type: 'done', id, wav, stats }, [wav]);
+      const cfg = MODES[mode] || MODES.strong;
+      const limit = atten ?? cfg.atten ?? DEFAULTS.attenuationDb;
+      const url = await loadWasm();
+      const df = await DeepFilter.create({ wasmUrl: url, attenuationLimit: limit });
+      df.setPostFilterBeta(beta ?? DEFAULTS.postFilterBeta);
+      const { pcm: out, stats } = await denoiseInt16(
+        df,
+        pcm,
+        {
+          attenuationDb: atten,
+          postFilterBeta: beta,
+          gate: null,
+          levelMatch: false,
+          padSec: DEFAULTS.padSec,
+          rawPcm: true,
+        },
+        null
+      );
+      df.destroy();
+
+      // متوسط: the model's take mixed back into the original, sample by sample.
+      let gate = null;
+      const mix = cfg.mix ?? 1.0;
+      if (mix < 1) {
+        const n = Math.min(pcm.length, out.length);
+        const a = mix;
+        const b = 1 - mix;
+        for (let i = 0; i < n; i++) out[i] = Math.round(a * out[i] + b * pcm[i]);
+      } else if (mode === 'gated') {
+        // Kept for measurement: model only on frames it is sure are noise.
+        gate = modelGate(pcm, out, { thresholdDb: -10, rampMs: 35 });
+      }
+
+      post(
+        { type: 'segDone', id, index, pcm: out, trimStart, trimLen, stats: { ...stats, mode: mode || 'strong', gate } },
+        [out.buffer]
+      );
+      return;
+    }
+
+    if (msg.type === 'mp3init') {
+      mp3 = new Mp3Encoder(1, 48000, msg.bitrate || 96);
+      post({ type: 'mp3init', id: msg.id });
+      return;
+    }
+    if (msg.type === 'mp3') {
+      const bytes = mp3.encodeBuffer(msg.pcm);
+      post({ type: 'mp3', id: msg.id, bytes }, bytes.length ? [bytes.buffer] : []);
+      return;
+    }
+    if (msg.type === 'mp3end') {
+      const bytes = mp3 ? mp3.flush() : new Int8Array(0);
+      mp3 = null;
+      post({ type: 'mp3', id: msg.id, bytes, last: true }, bytes.length ? [bytes.buffer] : []);
       return;
     }
   } catch (e) {
@@ -160,4 +203,4 @@ self.onmessage = async (ev) => {
   }
 };
 
-post({ type: 'boot', sampleRate: SR });
+post({ type: 'boot' });

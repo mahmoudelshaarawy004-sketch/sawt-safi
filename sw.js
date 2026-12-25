@@ -2,7 +2,7 @@
 // Caches the app shell and the model so it opens and works with no network.
 // Bump CACHE when shipping a new version.
 
-const VERSION = '1.0.0';
+const VERSION = '1.2.0';
 const CACHE = 'sawt-safi-v' + VERSION;
 
 const SHELL = [
@@ -11,6 +11,9 @@ const SHELL = [
   './app.js',
   './worker.js',
   './pipeline.js',
+  './storage.js',
+  './lamejs.js',
+  './recorder-worklet.js',
   './df.js',
   './manifest.webmanifest',
   './icons/icon-192.png',

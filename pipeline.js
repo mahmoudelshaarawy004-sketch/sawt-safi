@@ -9,7 +9,7 @@
 // ~350 MB instead of the ~1 GB a float pipeline would need.
 
 export const SR = 48000;
-export const VERSION = '1.0.0';
+export const VERSION = '1.2.0';
 
 // DeepFilterNet3 latency in samples at 48 kHz (2 frames). Measured, not assumed:
 // cross-correlation of input vs output on the shipped wasm build.
@@ -178,6 +178,141 @@ function peakLimit(view, knee = 0.89, ceiling = 0.98) {
   return peak;
 }
 
+// Gate + loudness + limiter for one finished segment. Used by the long-file
+// path, where each segment is written to disk as soon as it is clean.
+export function postProcess(view, { gainDb = 0, gate = null } = {}) {
+  const lvl = levelDbOfFrames(view, 240);
+  const separationDb = percentile(lvl, 0.5) - percentile(lvl, 0.2);
+  let gateUsed = false;
+  if (gate && separationDb >= 12) {
+    applyGate(view, gate);
+    gateUsed = true;
+  }
+  if (gainDb) {
+    const g = Math.pow(10, gainDb / 20);
+    for (let i = 0; i < view.length; i++) {
+      const v = Math.round(view[i] * g);
+      view[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+    }
+  }
+  peakLimit(view);
+  return { gateUsed, separationDb: Math.round(separationDb * 10) / 10 };
+}
+
+export function wavHeader(dataBytes, sampleRate = SR) {
+  const buf = new ArrayBuffer(44);
+  writeWavHeader(new DataView(buf), dataBytes, sampleRate);
+  return new Uint8Array(buf);
+}
+
+// ---------- DSP-only path (no model) ----------
+// Safe by construction: it can lower noise but it cannot invent or eat words.
+function biquadCoefs(type, f0, Q, gainDb) {
+  const w0 = (2 * Math.PI * f0) / SR;
+  const cos = Math.cos(w0);
+  const sin = Math.sin(w0);
+  const alpha = sin / (2 * Q);
+  const A = Math.pow(10, gainDb / 40);
+  let b0, b1, b2, a0, a1, a2;
+  if (type === 'highpass') {
+    b0 = (1 + cos) / 2; b1 = -(1 + cos); b2 = (1 + cos) / 2;
+    a0 = 1 + alpha; a1 = -2 * cos; a2 = 1 - alpha;
+  } else if (type === 'highshelf') {
+    const sA = 2 * Math.sqrt(A) * alpha;
+    b0 = A * (A + 1 + (A - 1) * cos + sA);
+    b1 = -2 * A * (A - 1 + (A + 1) * cos);
+    b2 = A * (A + 1 + (A - 1) * cos - sA);
+    a0 = A + 1 - (A - 1) * cos + sA;
+    a1 = 2 * (A - 1 - (A + 1) * cos);
+    a2 = A + 1 - (A - 1) * cos - sA;
+  } else { // notch
+    b0 = 1; b1 = -2 * cos; b2 = 1;
+    a0 = 1 + alpha; a1 = -2 * cos; a2 = 1 - alpha;
+  }
+  return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+}
+
+function runBiquad(x, c) {
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+  for (let i = 0; i < x.length; i++) {
+    const xi = x[i];
+    const y = c.b0 * xi + c.b1 * x1 + c.b2 * x2 - c.a1 * y1 - c.a2 * y2;
+    x2 = x1; x1 = xi; y2 = y1; y1 = y; x[i] = y;
+  }
+}
+
+// 90 Hz high-pass, gentle downward expander, small 300 Hz dip, +3 dB presence.
+export function dspOnly(view) {
+  const n = view.length;
+  const x = new Float32Array(n);
+  for (let i = 0; i < n; i++) x[i] = view[i] / 32768;
+
+  runBiquad(x, biquadCoefs('highpass', 90, 0.707, 0));
+
+  const fl = Math.round(0.01 * SR);
+  const nf = Math.floor(n / fl);
+  const env = new Float32Array(nf);
+  for (let f = 0; f < nf; f++) {
+    let s = 0;
+    for (let i = f * fl; i < (f + 1) * fl; i++) s += x[i] * x[i];
+    env[f] = 10 * Math.log10(s / fl + 1e-20);
+  }
+  const sorted = Float32Array.from(env).sort();
+  const thr = sorted[Math.floor(sorted.length * 0.35)];
+  const g = new Float32Array(nf);
+  for (let f = 0; f < nf; f++) {
+    const gd = Math.max(-8, Math.min(0, (env[f] - thr) * 1.5));
+    g[f] = Math.pow(10, gd / 20);
+  }
+  const ramp = Math.round(0.03 * SR);
+  let acc = 1;
+  const coef = Math.exp(-1 / ramp);
+  for (let i = 0; i < n; i++) {
+    const f = Math.min(nf - 1, (i / fl) | 0);
+    acc = coef * acc + (1 - coef) * g[f];
+    x[i] *= acc;
+  }
+
+  runBiquad(x, biquadCoefs('notch', 300, 1.0, 0));
+  const t = Float32Array.from(x);
+  runBiquad(t, biquadCoefs('highshelf', 3500, 0.707, 3));
+  for (let i = 0; i < n; i++) x[i] = x[i] * 0.65 + t[i] * 0.35;
+
+  for (let i = 0; i < n; i++) {
+    const v = Math.round(x[i] * 32767);
+    view[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+  }
+}
+
+// Model-gated blend: keep the model's output only where it is confident the
+// frame is noise (it pulled the level down a lot); elsewhere keep the original.
+export function modelGate(input, out, { thresholdDb = -10, rampMs = 35 } = {}) {
+  const n = Math.min(input.length, out.length);
+  const hop = Math.round(0.02 * SR);
+  const nf = Math.floor(n / hop);
+  const mask = new Float32Array(nf);
+  for (let f = 0; f < nf; f++) {
+    let si = 0, so = 0;
+    for (let i = f * hop; i < (f + 1) * hop; i++) {
+      const a = input[i] / 32768, b = out[i] / 32768;
+      si += a * a; so += b * b;
+    }
+    const gain = 10 * Math.log10((so + 1e-20) / (si + 1e-20));
+    mask[f] = gain < thresholdDb ? 1 : 0;
+  }
+  const r = Math.max(1, Math.round((rampMs / 1000) * SR));
+  const coef = Math.exp(-1 / r);
+  let acc = 0;
+  let confFrames = 0;
+  for (let f = 0; f < nf; f++) confFrames += mask[f];
+  for (let i = 0; i < n; i++) {
+    const f = Math.min(nf - 1, (i / hop) | 0);
+    acc = coef * acc + (1 - coef) * mask[f];
+    out[i] = Math.round(input[i] * (1 - acc) + out[i] * acc);
+  }
+  return { confidentNoiseFrac: nf ? confFrames / nf : 0 };
+}
+
 /**
  * Process a whole recording.
  * @param df  a DeepFilter instance (fresh per file: its state is recurrent)
@@ -192,9 +327,10 @@ export async function denoiseInt16(df, input, opts = {}, onProgress) {
   const pad = Math.round(cfg.padSec * SR);
   const D = pad + (opts.delay ?? DF_DELAY);
 
-  const outBuf = new ArrayBuffer(44 + n * 2);
-  const header = new DataView(outBuf, 0, 44);
-  const out = new Int16Array(outBuf, 44);
+  const raw = !!cfg.rawPcm;
+  const outBuf = new ArrayBuffer((raw ? 0 : 44) + n * 2);
+  const header = raw ? null : new DataView(outBuf, 0, 44);
+  const out = new Int16Array(outBuf, raw ? 0 : 44);
 
   // The model delays its output by `delay` samples; combined with the lead-in
   // that is D samples we simply drop. Two spare frames are fed at the end so
@@ -277,12 +413,13 @@ export async function denoiseInt16(df, input, opts = {}, onProgress) {
   }
 
   peakLimit(out);
-  writeWavHeader(header, n * 2, SR);
+  if (!raw) writeWavHeader(header, n * 2, SR);
 
   // Report the floor of the file the user actually gets (after level matching).
   const noiseAfter = noiseAfterRaw + gainDb;
   return {
-    wav: outBuf,
+    wav: raw ? null : outBuf,
+    pcm: raw ? out : null,
     stats: {
       ms: Math.round(performance.now() - t0),
       msModel: Math.round(msDf),
