@@ -172,7 +172,18 @@ function onWorkerMessage(ev) {
   if (m.type === 'error') {
     const p = pending.get(m.id);
     if (p) { pending.delete(m.id); p.reject(new Error(m.message)); }
-    else { console.error('[worker error]', m.message); }
+    else {
+      console.error('[worker error]', m.message);
+      // The model could not be fetched (first run without internet). Say it
+      // plainly instead of sitting on "getting the model ready" forever, and
+      // keep طبيعي usable because it does not need the model.
+      if (!state.modelReady) {
+        setStatus('الموديل محتاج نت أول مرة · «طبيعي» شغال من غيره', false);
+        el.fatal.textContent = 'مش قادر أنزّل الموديل. جرّب «طبيعي» — بيشتغل من غير نت.';
+        el.fatal.classList.remove('hidden');
+        refreshCleanButton();
+      }
+    }
   }
 }
 
