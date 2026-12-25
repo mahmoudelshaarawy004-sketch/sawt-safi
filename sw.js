@@ -1,9 +1,14 @@
 // صوت صافي — service worker.
 // Caches the app shell and the model so it opens and works with no network.
-// Bump CACHE when shipping a new version.
+//
+// !! BUMP `BUILD` ON EVERY PUBLISH !!
+// A browser only installs a new service worker when sw.js itself changes. If a
+// publish leaves this file byte-identical, everyone who already opened the app
+// keeps the old cached app.js and sees nothing new.
 
 const VERSION = '1.2.0';
-const CACHE = 'sawt-safi-v' + VERSION;
+const BUILD = 'b2'; // bump on every publish, even when only app code changed
+const CACHE = 'sawt-safi-v' + VERSION + '-' + BUILD;
 
 const SHELL = [
   './',
@@ -11,6 +16,7 @@ const SHELL = [
   './app.js',
   './worker.js',
   './pipeline.js',
+  './engines.js',
   './storage.js',
   './lamejs.js',
   './recorder-worklet.js',
